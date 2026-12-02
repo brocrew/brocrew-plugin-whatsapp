@@ -51,7 +51,9 @@ assert.deepEqual([createHash('sha256').update(archive).digest('hex'), archive.le
 const appData = path.join(root, 'a')
 const fixture = path.join(appData, 'repo-fixture')
 fs.mkdirSync(path.join(fixture, 'archives'), { recursive: true, mode: 0o700 })
-fs.writeFileSync(path.join(fixture, 'catalogue.json'), JSON.stringify(listFor({ ...entry, targets: [pin] })))
+const { authors: _authors, ...legacyEntry } = entry
+fs.writeFileSync(path.join(fixture, 'catalogue.json'), JSON.stringify(listFor({ ...legacyEntry, targets: [pin] })))
+fs.writeFileSync(path.join(fixture, 'catalogue-v2.json'), JSON.stringify(listFor({ ...entry, targets: [pin] })))
 fs.writeFileSync(path.join(fixture, 'archives', `${pin.sha256}.tar.gz`), archive)
 
 const records = []
@@ -63,6 +65,24 @@ function bin(name) {
   return path.join(path.dirname(manifest), typeof executable === 'string' ? executable : executable[name])
 }
 const sources = buildSources(repo)
+const productionPath = path.join(repo, 'apps/desktop/src/main/plugins/production.ts')
+const originalProduction = fs.readFileSync(productionPath, 'utf8')
+const fixtureAnchor = '            !options.fixtureSource &&\n            !devSource &&'
+assert.equal(originalProduction.split(fixtureAnchor).length, 2)
+const ownerAnchor = '              options.fixtureSource || devSource\n                ? undefined'
+assert.equal(originalProduction.split(ownerAnchor).length, 2)
+const modernListAnchor = '                        sourceVersion: 2,\n                      })'
+assert.equal(originalProduction.split(modernListAnchor).length, 2)
+const modernPlanAnchor = "                      source: 'repo-list',\n                      sourceVersion: 2,\n                      appVersion: options.appVersion,"
+assert.equal(originalProduction.split(modernPlanAnchor).length, 2)
+const projectedProduction = originalProduction
+  .replace(fixtureAnchor,
+    `            options.fixtureSource === ${JSON.stringify(fixture)} &&\n            !devSource &&`)
+  .replace(ownerAnchor, '              devSource\n                ? undefined')
+  .replace(modernListAnchor,
+    `                        sourceVersion: 2,\n                        fixtureSource: options.fixtureSource,\n                      })`)
+  .replace(modernPlanAnchor,
+    `${modernPlanAnchor}\n                      fixtureSource: options.fixtureSource,`)
 const browser = path.join(root, 'no-browser', process.platform === 'darwin' ? 'chrome' : 'chrome.exe')
 const projected = projectBuild(
   sources.original.config,
@@ -78,6 +98,7 @@ try {
   fs.writeFileSync(sources.configPath, projected.config)
   fs.writeFileSync(sources.entryPath, projected.entry)
   fs.writeFileSync(sources.compositionPath, projected.composition)
+  fs.writeFileSync(productionPath, projectedProduction)
   await command(process.execPath, ['scripts/prepare-plugin-node.mjs'], root, records, { cwd: repo })
   await command(process.execPath, [bin('electron-vite'), 'build'], root, records, { cwd: desktop })
   const args = [bin('electron-builder'), process.platform === 'darwin' ? '--mac' : '--win',
@@ -90,6 +111,7 @@ try {
   fs.writeFileSync(sources.configPath, sources.original.config)
   fs.writeFileSync(sources.entryPath, sources.original.entry)
   fs.writeFileSync(sources.compositionPath, sources.original.composition)
+  fs.writeFileSync(productionPath, originalProduction)
 }
 
 const app = path.join(desktop, process.platform === 'darwin' ? 'dist/mac-arm64/BroCrew.app' : 'dist/win-unpacked')

@@ -1,7 +1,7 @@
 name: WhatsApp 0.1.9 isolated packaged check
 on:
   push:
-    branches: [oneoff/whatsapp-019-offline-packaged]
+    branches: [oneoff/whatsapp-019-offline-catalogue]
 permissions:
   actions: read
   contents: read
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, windows-2025]
+        runner: [macos-15, windows-2022]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
