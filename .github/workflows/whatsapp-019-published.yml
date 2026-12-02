@@ -1,0 +1,68 @@
+name: WhatsApp 0.1.9 published packaged check
+on:
+  push:
+    branches: [oneoff/whatsapp-019-published]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  packaged:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Keep source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          repository: brocrew/brocrew
+          ref: de082090e7442fa863d9364b81632da16afb41c6
+          path: app-source
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.11.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: app-source/.nvmrc
+      - name: Stage an isolated runner root
+        id: scratch
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          import path from 'node:path'
+          const root = fs.mkdtempSync(path.join(fs.realpathSync.native(process.env.RUNNER_TEMP), 'wa-'))
+          fs.renameSync(path.join(process.env.GITHUB_WORKSPACE, 'app-source'), path.join(root, 'repo'))
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `root=${root}\n`)
+          JS
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46895347463
+          name: whatsapp-build-only-53975299c49f09f0a45374387d4673e209fcee2e
+          path: ${{ steps.scratch.outputs.root }}/original
+      - name: Install pinned desktop dependencies
+        working-directory: ${{ steps.scratch.outputs.root }}/repo
+        run: pnpm install --frozen-lockfile ${{ runner.os == 'Windows' && '--config.package-import-method=copy' || '' }}
+      - name: Install, configure unlinked, uninstall, and close
+        shell: bash
+        env:
+          WA_CHECK_ROOT: ${{ steps.scratch.outputs.root }}
+        run: |
+          set -o pipefail
+          node scripts/whatsapp-019-published.mjs "$WA_CHECK_ROOT" 2>&1 | tee whatsapp-019-published.log
+      - name: Save packaged check receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: whatsapp-019-published-${{ matrix.runner }}
+          path: whatsapp-019-published.log
+          if-no-files-found: warn
+          retention-days: 7
