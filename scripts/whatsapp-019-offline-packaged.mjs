@@ -126,11 +126,48 @@ async function card() {
   assert.equal(result?.ok, true)
   return result.cards.find((one) => one.id === 'whatsapp')
 }
+async function withPluginWitness(stage, work) {
+  try {
+    return await work()
+  } catch (error) {
+    const shown = await run.cdp.evaluate(`
+      const card = document.querySelector('[data-plugin="whatsapp"]');
+      return {tab: document.querySelector('[data-cy="settings-tab-plugins"]')?.getAttribute('aria-selected') ?? null,
+        card: card?.innerText.slice(0, 1200) ?? null,
+        review: Boolean(card?.querySelector('[data-cy="plugin-review-details"]')),
+        confirm: Boolean(document.querySelector('[data-cy="plugin-review-confirm"]'))};
+    `).catch(() => ({ unavailable: true }))
+    console.error(`Plugin ${stage} witness:`, JSON.stringify(shown))
+    throw error
+  }
+}
+async function pressVisible(selector) {
+  await waitFor(() => run.cdp.evaluate(`
+    const control = document.querySelector(${JSON.stringify(selector)});
+    return Boolean(control && control.getClientRects().length && !control.disabled);`), 60000)
+  await press(run.cdp, selector)
+}
 try {
   run = await startApp({ root, app, workspace, global, records })
   await openPlugins(run.cdp)
   assert.equal((await card()).installed, false)
-  await press(run.cdp, select('plugin-install'))
+  await withPluginWitness('review', async () => {
+    await pressVisible(select('plugin-review-install'))
+    await waitFor(() => run.cdp.evaluate(`
+      const box = document.querySelector('[data-plugin="whatsapp"] [data-cy="plugin-review-details"]');
+      return Boolean(box?.querySelector('[data-cy="plugin-review-confirm"]:not(:disabled)'));`), 60000)
+    const review = await run.cdp.evaluate(`
+      const box = document.querySelector('[data-plugin="whatsapp"] [data-cy="plugin-review-details"]');
+      return [...box.querySelectorAll('bdi')].map((one) => one.textContent.trim());`)
+    assert.equal(review[0], '0.1.9')
+    assert.equal(review[1], entry.authors.join(', '))
+    await pressVisible(select('plugin-review-confirm'))
+    // A list request revokes consent. Let the UI finish the confirmed install first.
+    await waitFor(() => run.cdp.evaluate(`
+      const box = document.querySelector('[data-plugin="whatsapp"]');
+      return Boolean(box?.textContent.includes('Installed for all workspaces.') &&
+        !box.querySelector('[data-cy="plugin-starting"]'));`), 240000)
+  })
   await waitFor(async () => (await card())?.state === 'Running' && (await card())?.installed, 90000)
   assert.equal((await card()).installedVersion, '0.1.9')
   await waitFor(async () => (await samples(global, records, root)).filter((one) =>

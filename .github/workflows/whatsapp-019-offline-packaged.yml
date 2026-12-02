@@ -1,7 +1,7 @@
 name: WhatsApp 0.1.9 isolated packaged check
 on:
   push:
-    branches: [oneoff/whatsapp-019-offline-catalogue]
+    branches: [oneoff/whatsapp-019-offline-final]
 permissions:
   actions: read
   contents: read
