@@ -1,4 +1,11 @@
-import type { Bridge, BridgeGroup, BridgeReply, BridgeState, BridgeStatus } from '../src/bridge.js'
+import {
+  BridgeNotRunning,
+  type Bridge,
+  type BridgeGroup,
+  type BridgeReply,
+  type BridgeState,
+  type BridgeStatus,
+} from '../src/bridge.js'
 
 export const ROWING = { jid: '120363000000000001@g.us', name: 'Harbour Rowing Club' }
 export const ALLOTMENT = { jid: '120363000000000002@g.us', name: 'Allotment Society' }
@@ -64,7 +71,11 @@ export class FakeBridge implements Bridge {
   requests: Array<{ route: string; body: unknown }> = []
   /** An error code the next send answers with, as the bridge would. */
   sendError: string | undefined
+  /** A send waits for this before it answers, like a slow phone. */
+  sendHeld: Promise<void> | undefined
   mediaError: string | undefined
+  /** False while the bridge program is down, as after a crash until its restart. */
+  running = true
   unlinked = 0
 
   status(): BridgeStatus {
@@ -79,13 +90,19 @@ export class FakeBridge implements Bridge {
       removeOnPhone: false,
     }
   }
+  /** False for the first moments after linking, before the bridge has read the groups. */
+  groupsKnown = true
   groups(): readonly BridgeGroup[] {
-    return this.state === 'linked' ? this.groupList : []
+    return this.groupsRead() ? this.groupList : []
+  }
+  groupsRead(): boolean {
+    return this.state === 'linked' && this.groupsKnown
   }
   async refreshGroups(): Promise<void> {
     await this.call('/groups', { refresh: true })
   }
   async call(route: string, body: unknown): Promise<BridgeReply> {
+    if (!this.running) throw new BridgeNotRunning()
     this.requests.push({ route, body })
     const asked = (body ?? {}) as Record<string, unknown>
     const visible = (chat: string) =>
@@ -151,6 +168,7 @@ export class FakeBridge implements Bridge {
           preview: '/9j/AA==',
         })
       case '/send': {
+        await this.sendHeld
         const error = this.sendError
         this.sendError = undefined
         return error ? refused(error) : ok({})

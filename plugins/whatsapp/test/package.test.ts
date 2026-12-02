@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { loadConfig } from '../src/config.js'
+import { BridgeUnavailable, type Bridge, type BridgeReply } from '../src/bridge.js'
 import { startWhatsApp, VERSION } from '../src/app.js'
 import { silentLogger } from '../src/logger.js'
 import { REFUSALS, fileRefusal } from '../src/refusals.js'
@@ -43,12 +44,10 @@ async function boot(options: { read?: boolean; writable?: string[]; prefix?: boo
   const url = `http://127.0.0.1:${(server.httpServer.address() as { port: number }).port}`
   const request = requestFor(url)
   const client = new Client({ name: 'fictional-agent', version: '1.0.0' })
-  await connectClient(
-    client,
-    new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
-      requestInit: { headers: { authorization: `Bearer ${mcpToken}` } },
-    }),
-  )
+  const transport = new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+    requestInit: { headers: { authorization: `Bearer ${mcpToken}` } },
+  })
+  await connectClient(client, transport)
   async function call(name: string, args: Record<string, unknown> = {}) {
     const result = (await client.callTool({ name, arguments: args })) as {
       content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>
@@ -59,23 +58,16 @@ async function boot(options: { read?: boolean; writable?: string[]; prefix?: boo
   }
   const text = async (name: string, args: Record<string, unknown> = {}) =>
     (await call(name, args)).content.find((one) => one.type === 'text')!.text!
-  const refusals = () =>
-    fs.existsSync(path.join(config.home, 'refusals.jsonl'))
-      ? fs
-          .readFileSync(path.join(config.home, 'refusals.jsonl'), 'utf8')
-          .trim()
-          .split('\n')
-          .map((line) => JSON.parse(line))
-      : []
   return {
+    url,
     config,
     settings: server.settings,
     bridge,
     client,
+    sessionId: transport.sessionId,
     request,
     call,
     text,
-    refusals,
     tools: async () => (await client.listTools()).tools,
     tick: (ms: number) => (clock += ms),
   }
@@ -121,6 +113,28 @@ describe('WhatsApp package', () => {
     expect(
       (await request('/v1/status', adminToken, undefined, 'https://fictional.invalid')).status,
     ).toBe(403)
+  })
+
+  it('starts without its own self-exam and still answers an older app’s startup exam', async () => {
+    const { url } = await boot()
+    const exam = (path: string, token: string | undefined, method: 'GET' | 'POST') =>
+      fetch(url + path, {
+        method,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        redirect: 'manual',
+      }).then(async (response) => {
+        await response.body?.cancel()
+        return response.status
+      })
+    for (const [path, token, method] of [
+      ['/healthz', undefined, 'GET'],
+      ['/healthz', 'invalid', 'GET'],
+      ['/healthz', mcpToken, 'GET'],
+      ['/mcp', undefined, 'POST'],
+      ['/mcp', adminToken, 'POST'],
+    ] as const)
+      expect(await exam(path, token, method)).toBe(401)
+    expect(await exam('/healthz', adminToken, 'GET')).toBe(200)
   })
 
   it('refreshes groups through the bridge only for the person, preserving writing choices', async () => {
@@ -268,8 +282,8 @@ describe('WhatsApp package', () => {
 })
 
 describe('reading', () => {
-  it('refuses every reading tool while reading is off, and logs the refusal without what was asked', async () => {
-    const { call, refusals, bridge } = await boot()
+  it('returns the fixed refusal for every reading tool while reading is off', async () => {
+    const { call, config, bridge } = await boot()
     for (const [name, args] of [
       ['list_chats', { query: 'rowing' }],
       ['read_messages', { chat: ROWING.jid }],
@@ -281,15 +295,21 @@ describe('reading', () => {
       expect(result.content).toEqual([{ type: 'text', text: refused(REFUSALS['read-off']) }])
     }
     expect(bridge.requests).toEqual([])
-    const logged = refusals()
-    expect(logged.map((one) => [one.tool, one.refused])).toEqual([
-      ['list_chats', 'read-off'],
-      ['read_messages', 'read-off'],
-      ['search_messages', 'read-off'],
-      ['search_contacts', 'read-off'],
-      ['get_media', 'read-off'],
-    ])
-    expect(JSON.stringify(logged)).not.toMatch(/secret plans|rowing|Ines/)
+    expect(fs.existsSync(path.join(config.home, 'refusals.jsonl'))).toBe(false)
+  })
+
+  it('leaves existing refusal logs untouched', async () => {
+    const { config, text } = await boot()
+    const active = path.join(config.home, 'refusals.jsonl')
+    const rotated = path.join(config.home, 'refusals.1.jsonl')
+    const entry = '{"tool":"list_chats","refused":"read-off"}\n'
+    const previous = entry.repeat(26_000)
+    fs.writeFileSync(active, previous)
+    fs.writeFileSync(rotated, entry)
+
+    expect(await text('list_chats')).toBe(refused(REFUSALS['read-off']))
+    expect(fs.readFileSync(active, 'utf8')).toBe(previous)
+    expect(fs.readFileSync(rotated, 'utf8')).toBe(entry)
   })
 
   it('reads chats and messages once the person allows it, naming what an agent sent', async () => {
@@ -322,6 +342,71 @@ describe('reading', () => {
       1,
     )
     expect(JSON.parse(await text('search_contacts', { query: 'e' })).contacts).toHaveLength(2)
+  })
+
+  it('passes each local read the MCP request signal without a bridge deadline', async () => {
+    const { text, bridge } = await boot({ read: true })
+    const call = vi.spyOn(bridge as Bridge, 'call')
+    await text('list_chats')
+    await text('read_messages', { chat: ROWING.jid })
+    await text('search_messages', { query: 'thursday' })
+    await text('search_contacts', { query: 'Ines' })
+
+    expect(call.mock.calls.map(([route]) => route)).toEqual([
+      '/chats',
+      '/messages',
+      '/messages',
+      '/contacts',
+    ])
+    for (const [, , options] of call.mock.calls) {
+      expect(options.signal).toBeInstanceOf(AbortSignal)
+      expect(options.timeoutMs).toBeUndefined()
+    }
+  })
+
+  it('cancels a held local read on an MCP notification before closing HTTP', async () => {
+    const { url, sessionId, bridge } = await boot({ read: true })
+    const held = Promise.withResolvers<BridgeReply>()
+    const call = vi.spyOn(bridge as Bridge, 'call').mockReturnValueOnce(held.promise)
+    const http = new AbortController()
+    const headers = {
+      authorization: `Bearer ${mcpToken}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'mcp-session-id': sessionId!,
+    }
+    const read = fetch(url + '/mcp', {
+      method: 'POST',
+      headers,
+      signal: http.signal,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'held-read',
+        method: 'tools/call',
+        params: { name: 'list_chats', arguments: {} },
+      }),
+    }).catch(() => undefined)
+    try {
+      await vi.waitFor(() => expect(call).toHaveBeenCalledOnce())
+      const signal = call.mock.calls[0]![2].signal!
+      expect(signal.aborted).toBe(false)
+      const canceled = await fetch(url + '/mcp', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/cancelled',
+          params: { requestId: 'held-read' },
+        }),
+      })
+      expect(canceled.status).toBe(202)
+      await vi.waitFor(() => expect(signal.aborted).toBe(true))
+      expect(http.signal.aborted).toBe(false)
+    } finally {
+      held.resolve({ status: 200, body: { chats: [] } })
+      http.abort()
+      await (await read)?.body?.cancel().catch(() => undefined)
+    }
   })
 
   it.each([
@@ -407,6 +492,27 @@ describe('reading', () => {
       refused(REFUSALS['no-media']),
     )
   })
+
+  it('returns a downloaded document without requiring a photo or PDF kind', async () => {
+    const { call, config, bridge } = await boot({ read: true })
+    vi.spyOn(bridge, 'call').mockImplementationOnce(async (_route, request) => ({
+      status: 200,
+      body: {
+        kind: 'document',
+        mime: 'application/zip',
+        size: 12,
+        path: (request as { out: string }).out.replace(/\.jpg$/, '.zip'),
+      },
+    }))
+    const result = await call('get_media', { chat: INES, message: 'MSG00003' })
+    expect(result.content).toHaveLength(1)
+    expect(JSON.parse(result.content[0].text!)).toMatchObject({
+      kind: 'document',
+      type: 'application/zip',
+      bytes: 12,
+    })
+    expect(path.dirname(JSON.parse(result.content[0].text!).saved)).toBe(config.downloads)
+  })
 })
 
 describe('sending', () => {
@@ -418,7 +524,7 @@ describe('sending', () => {
   })
 
   it('sends only to a writable group, never to a person, with the 🤖 start', async () => {
-    const { call, bridge, refusals } = await boot({ writable: [ROWING.jid, ALTOS.jid] })
+    const { call, bridge } = await boot({ writable: [ROWING.jid, ALTOS.jid] })
     expect(
       (await call('send_to_group', { group: ROWING.name, text: 'Boats at seven' })).content[0].text,
     ).toBe(JSON.stringify({ sent: true, group: ROWING.name }))
@@ -428,7 +534,6 @@ describe('sending', () => {
         refused(REFUSALS['cannot-write']),
       )
     expect(bridge.sends()).toHaveLength(1)
-    expect(refusals().map((one) => one.refused)).toEqual(Array(4).fill('cannot-write'))
   })
 
   it('asks for the id when two writable groups share a name', async () => {
@@ -448,16 +553,13 @@ describe('sending', () => {
     expect(bridge.sends()[0].text).toBe('Plain words')
   })
 
-  it('refuses too long a message, too many and the same one twice', async () => {
+  it('sends long text while refusing too many messages and the same one twice', async () => {
     const { call, tick } = await boot({ writable: [ROWING.jid, ALLOTMENT.jid] })
     expect(
       (await call('send_to_group', { group: ROWING.jid, text: '🌊'.repeat(4001) })).content[0].text,
-    ).toBe(refused(REFUSALS['too-long']))
-    expect(
-      (await call('send_to_group', { group: ROWING.jid, text: '🌊'.repeat(4000) })).content[0].text,
     ).toContain('"sent":true')
     expect(
-      (await call('send_to_group', { group: ROWING.jid, text: '🌊'.repeat(4000) })).content[0].text,
+      (await call('send_to_group', { group: ROWING.jid, text: '🌊'.repeat(4001) })).content[0].text,
     ).toBe(refused(REFUSALS.duplicate))
     for (let i = 0; i < 4; i++)
       await call('send_to_group', { group: ROWING.jid, text: `Note ${i}` })
@@ -471,6 +573,29 @@ describe('sending', () => {
     expect(
       (await call('send_to_group', { group: ROWING.jid, text: 'Sixth' })).content[0].text,
     ).toContain('"sent":true')
+  })
+
+  it('sends the same text once when two calls for it run at the same time', async () => {
+    const { client, bridge } = await boot({ writable: [ROWING.jid] })
+    let release!: () => void
+    bridge.sendHeld = new Promise((resolve) => {
+      release = resolve
+    })
+    const send = async () => {
+      const result = (await client.callTool({
+        name: 'send_to_group',
+        arguments: { group: ROWING.jid, text: 'Boats at seven' },
+      })) as { content: Array<{ text?: string }> }
+      return result.content[0].text
+    }
+    const both = [send(), send()]
+    expect(await Promise.race(both)).toBe(refused(REFUSALS.duplicate))
+    expect(bridge.sends()).toHaveLength(1)
+    release()
+    expect((await Promise.all(both)).sort()).toEqual(
+      [refused(REFUSALS.duplicate), JSON.stringify({ sent: true, group: ROWING.name })].sort(),
+    )
+    expect(bridge.sends()).toEqual([{ group: ROWING.jid, text: '🤖 Boats at seven' }])
   })
 
   it('takes a file only from the files folder, sending its path, name and size', async () => {
@@ -515,19 +640,19 @@ describe('sending', () => {
     expect(
       (await call('send_to_group', { group: ROWING.jid, file: inside, text: 'c'.repeat(1001) }))
         .content[0].text,
-    ).toBe(refused(REFUSALS['caption-too-long']))
+    ).toContain('"sent":true')
     bridge.sendError = 'unsupported_media_type'
     expect(
       (await call('send_to_group', { group: ROWING.jid, file: inside, text: 'typed' })).content[0]
         .text,
     ).toBe(refused(REFUSALS['file-type']))
-    expect(bridge.sends()).toHaveLength(2)
+    expect(bridge.sends()).toHaveLength(3)
   })
 
   it.each([ROWING.name, ROWING.jid])(
     'rechecks Can write after preparing a file for %s',
     async (group) => {
-      const { call, bridge, config, settings, refusals } = await boot({
+      const { call, bridge, config, settings } = await boot({
         writable: [ROWING.jid],
       })
       const file = path.join(config.files, 'minutes.pdf')
@@ -556,7 +681,6 @@ describe('sending', () => {
       expect(settings.get().writable).toEqual([])
       expect(bridge.sends()).toEqual([])
       expect(result.content[0].text).toBe(refused(REFUSALS['cannot-write']))
-      expect(refusals().map((one) => one.refused)).toEqual(['cannot-write'])
 
       settings.setWritable(ROWING.jid, true)
       expect((await call('send_to_group', { group, file })).content[0].text).toBe(
@@ -567,7 +691,7 @@ describe('sending', () => {
   )
 
   it('reports audio sent and the source caption error without retrying or releasing the send', async () => {
-    const { call, client, bridge, config, refusals } = await boot({ writable: [ROWING.jid] })
+    const { call, client, bridge, config } = await boot({ writable: [ROWING.jid] })
     const file = path.join(config.files, 'meeting.mp3')
     fs.writeFileSync(file, Buffer.from('ID3\u0004fictional audio'))
     const originalCall = bridge.call.bind(bridge)
@@ -598,23 +722,24 @@ describe('sending', () => {
       file: 'meeting.mp3',
     })
     expect(sendCalls).toBe(1)
-    expect(refusals()).toEqual([])
     const repeated = await call('send_to_group', { group: ROWING.jid, text: 'Meet at six', file })
     expect(repeated.content[0].text).toBe(refused(REFUSALS.duplicate))
     expect(sendCalls).toBe(1)
   })
 
-  it.each(['send_to_group', 'search_contacts'])('preserves bridge errors from %s', async (tool) => {
-    const { client, bridge, refusals } = await boot({ read: true, writable: [ROWING.jid] })
-    const reply = { status: 503, body: { error: 'send_failed', detail: 'Connection closed' } }
+  it.each([
+    ['send_to_group', 'Hello', 503, 'Connection closed'],
+    ['search_contacts', 'Ines', 503, 'Connection closed'],
+    ['send_to_group', 'x'.repeat(4001), 502, 'server returned error 413'],
+  ] as const)('preserves bridge errors from %s', async (tool, text, status, detail) => {
+    const { client, bridge } = await boot({ read: true, writable: [ROWING.jid] })
+    const reply = { status, body: { error: 'send_failed', detail } }
     vi.spyOn(bridge, 'call').mockResolvedValueOnce(reply)
-    const args =
-      tool === 'search_contacts' ? { query: 'Ines' } : { group: ROWING.jid, text: 'Hello' }
+    const args = tool === 'search_contacts' ? { query: text } : { group: ROWING.jid, text }
     expect(await client.callTool({ name: tool, arguments: args })).toEqual({
       isError: true,
       content: [{ type: 'text', text: `Error: ${JSON.stringify(reply)}` }],
     })
-    expect(refusals()).toEqual([])
   })
 
   it('refuses sending while no phone is linked', async () => {
@@ -624,5 +749,92 @@ describe('sending', () => {
       (await call('send_to_group', { group: ROWING.jid, text: 'Hello' })).content[0].text,
     ).toBe(refused(REFUSALS['not-linked']))
     expect(bridge.sends()).toEqual([])
+  })
+
+  it.each(['starting', 'linked before its groups are read'])(
+    'says try again, not that a ticked group is gone, while the bridge is %s',
+    async (moment) => {
+      const { call, text, bridge } = await boot({ writable: [ROWING.jid] })
+      if (moment === 'starting') bridge.state = 'starting'
+      else bridge.groupsKnown = false
+      expect((await call('list_groups')).content[0].text).toBe(refused(REFUSALS.busy))
+      expect(
+        (await call('send_to_group', { group: ROWING.jid, text: 'Hello' })).content[0].text,
+      ).toBe(refused(REFUSALS.busy))
+      expect(bridge.sends()).toEqual([])
+      // Reading the ticked group's chat doesn't need the group list.
+      if (moment !== 'starting') expect(JSON.parse(await text('list_chats')).chats).toHaveLength(1)
+    },
+  )
+
+  it('says try again, not that no phone is linked, while a linked bridge reconnects', async () => {
+    const { call, bridge } = await boot({ read: true, writable: [ROWING.jid] })
+    bridge.sendError = 'not_connected'
+    bridge.mediaError = 'not_connected'
+    expect(
+      (await call('send_to_group', { group: ROWING.jid, text: 'Hello' })).content[0].text,
+    ).toBe(refused(REFUSALS.busy))
+    expect((await call('get_media', { chat: INES, message: 'MSG00003' })).content[0].text).toBe(
+      refused(REFUSALS.busy),
+    )
+  })
+
+  it('says try again, not an empty error, when a read finds the bridge restarting', async () => {
+    const { call, bridge } = await boot({ read: true })
+    vi.spyOn(bridge, 'call')
+      .mockRejectedValueOnce(new BridgeUnavailable())
+      .mockImplementationOnce(async () => {
+        bridge.state = 'unlinked'
+        throw new BridgeUnavailable()
+      })
+    expect((await call('list_chats')).content[0].text).toBe(refused(REFUSALS.busy))
+    // A phone unlinked while the read was on its way is still said to be unlinked.
+    expect((await call('list_chats')).content[0].text).toBe(refused(REFUSALS['not-linked']))
+  })
+
+  it('says try again, and lets the message go once the bridge is back, when no bridge program was running to take it', async () => {
+    const { call, bridge } = await boot({ writable: [ROWING.jid] })
+    bridge.running = false
+    // None of these reaches the bridge, so none counts toward the limits.
+    for (let i = 0; i < 5; i++)
+      expect(
+        (await call('send_to_group', { group: ROWING.jid, text: `Note ${i}` })).content[0].text,
+      ).toBe(refused(REFUSALS.busy))
+    bridge.running = true
+    for (let i = 0; i < 5; i++)
+      expect(
+        (await call('send_to_group', { group: ROWING.jid, text: `Note ${i}` })).content[0].text,
+      ).toContain('"sent":true')
+    expect(
+      (await call('send_to_group', { group: ROWING.jid, text: 'Sixth' })).content[0].text,
+    ).toBe(refused(REFUSALS['too-many']))
+    expect(bridge.sends()).toHaveLength(5)
+  })
+
+  it.each([
+    ['timed out or was cut off on its way', () => Promise.reject(new BridgeUnavailable())],
+    [
+      'failed after the bridge took it',
+      () => Promise.resolve({ status: 502, body: { error: 'send_failed', detail: 'Closed' } }),
+    ],
+  ] as const)('keeps counting a send that %s, which may have gone out', async (_, failed) => {
+    const { call, client, bridge } = await boot({ writable: [ROWING.jid] })
+    const sent = vi.spyOn(bridge, 'call').mockImplementationOnce(failed)
+    const first = await client.callTool({
+      name: 'send_to_group',
+      arguments: { group: ROWING.jid, text: 'Note 0' },
+    })
+    expect(first.isError).toBe(true)
+    expect(
+      (await call('send_to_group', { group: ROWING.jid, text: 'Note 0' })).content[0].text,
+    ).toBe(refused(REFUSALS.duplicate))
+    for (let i = 1; i < 5; i++)
+      expect(
+        (await call('send_to_group', { group: ROWING.jid, text: `Note ${i}` })).content[0].text,
+      ).toContain('"sent":true')
+    expect(
+      (await call('send_to_group', { group: ROWING.jid, text: 'Sixth' })).content[0].text,
+    ).toBe(refused(REFUSALS['too-many']))
+    expect(sent).toHaveBeenCalledTimes(5)
   })
 })

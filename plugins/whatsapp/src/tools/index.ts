@@ -1,10 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto'
 import path from 'node:path'
-import type { Bridge, BridgeGroup } from '../bridge.js'
+import { BridgeNotRunning, BridgeUnavailable, type Bridge, type BridgeGroup } from '../bridge.js'
 import type { WhatsAppConfig } from '../config.js'
 import { LocalFileGuardError, openGuardedFile } from '../localFileGuard.js'
-import { SEND_LIMITS, characters, type SendPolicy } from '../policy.js'
-import type { RefusalCode, Refusals } from '../refusals.js'
+import type { SendPolicy } from '../policy.js'
+import { createRefusal, type RefusalCode } from '../refusals.js'
 import type { SettingsStore } from '../settings.js'
 import { currentRequestSignal } from '../shared/requestSignal.js'
 import { PublicToolError, type ToolHandler, type ToolResult } from '../shared/toolServer.js'
@@ -102,7 +102,6 @@ const MEDIA_REFUSALS: Readonly<Record<string, RefusalCode>> = Object.freeze({
   not_found: 'no-media',
   no_media: 'no-media',
   too_large: 'no-media',
-  unsupported_media_type: 'no-media',
 })
 const SEND_REFUSALS: Readonly<Record<string, RefusalCode>> = Object.freeze({
   ...BRIDGE_REFUSALS,
@@ -122,30 +121,34 @@ export interface ToolDeps {
   bridge: Bridge
   settings: SettingsStore
   policy: SendPolicy
-  refusals: Refusals
 }
 
 export function createWhatsAppTools(deps: ToolDeps): ToolHandler[] {
-  const { bridge, settings, refusals, config } = deps
+  const { bridge, settings, config } = deps
+  const refuse = createRefusal(config.files)
+
+  const unlinked = () => ['unlinked', 'pairing'].includes(bridge.status().state)
+  // The bridge answers not_connected, or can't be reached, while it reconnects or restarts too;
+  // only its status says the phone is unlinked.
+  const truly = (refusal: RefusalCode | undefined) =>
+    refusal === 'not-linked' && !unlinked() ? 'busy' : refusal
 
   async function ask(
-    tool: string,
     route: string,
     body: unknown,
-    timeoutMs: number,
+    options: { signal?: AbortSignal; timeoutMs?: number },
     known = BRIDGE_REFUSALS,
   ): Promise<unknown> {
-    const reply = await bridge.call(route, body, {
-      signal: currentRequestSignal(),
-      timeoutMs,
+    const reply = await bridge.call(route, body, options).catch((error: unknown) => {
+      throw error instanceof BridgeUnavailable ? refuse(unlinked() ? 'not-linked' : 'busy') : error
     })
     if (reply.status === 200) return reply.body
-    const { refusal } = refusalIn(known, reply.body)
-    if (refusal) throw refusals.refuse(tool, refusal)
+    const refusal = truly(refusalIn(known, reply.body).refusal)
+    if (refusal) throw refuse(refusal)
     throw new Error(JSON.stringify(reply))
   }
 
-  function access(tool: string, mode: 'read' | 'contacts' | 'write', chat?: string) {
+  function access(mode: 'read' | 'contacts' | 'write', chat?: string) {
     const { read, writable } = settings.get()
     if (
       mode !== 'write' &&
@@ -153,34 +156,36 @@ export function createWhatsAppTools(deps: ToolDeps): ToolHandler[] {
       (mode === 'contacts' ||
         (chat === undefined ? writable.length === 0 : !writable.includes(chat)))
     )
-      throw refusals.refuse(tool, 'read-off')
-    const state = bridge.status().state
-    if (state === 'unlinked' || state === 'pairing') throw refusals.refuse(tool, 'not-linked')
+      throw refuse('read-off')
+    if (unlinked()) throw refuse('not-linked')
+    // Until the bridge has read the groups since it linked, a ticked group is unknown, not missing.
+    // Reads don't need the group list.
+    if (mode === 'write' && !bridge.groupsRead()) throw refuse('busy')
     return {
       groups: bridge.groups().filter((group) => writable.includes(group.jid)),
       ...(read ? {} : { chats: writable }),
     }
   }
 
-  function groupNamed(tool: string, asked: string): BridgeGroup {
-    const { groups } = access(tool, 'write')
+  function groupNamed(asked: string): BridgeGroup {
+    const { groups } = access('write')
     if (asked.endsWith('@g.us')) {
       const found = groups.find((group) => group.jid === asked)
-      if (!found) throw refusals.refuse(tool, 'cannot-write')
+      if (!found) throw refuse('cannot-write')
       return found
     }
     const matches = groups.filter((group) => fold(group.name) === fold(asked))
-    if (matches.length === 0) throw refusals.refuse(tool, 'cannot-write')
-    if (matches.length > 1) throw refusals.refuse(tool, 'two-groups')
+    if (matches.length === 0) throw refuse('cannot-write')
+    if (matches.length > 1) throw refuse('two-groups')
     return matches[0]
   }
 
-  async function attachment(tool: string, file: string) {
+  async function attachment(file: string) {
     let guarded
     try {
       guarded = openGuardedFile(file, { roots: [config.files], maxBytes: FILE_BYTES })
     } catch (error) {
-      if (error instanceof LocalFileGuardError) throw refusals.refuse(tool, 'file')
+      if (error instanceof LocalFileGuardError) throw refuse('file')
       throw error
     }
     try {
@@ -197,238 +202,220 @@ export function createWhatsAppTools(deps: ToolDeps): ToolHandler[] {
     }
   }
 
-  const tools: Array<{ spec: ToolSpec; run(args: Record<string, unknown>): Promise<ToolResult> }> =
-    [
-      {
-        spec: {
-          name: 'list_chats',
-          description: 'Chats, newest first. Filter by name; paged.',
-          props: {
-            query: {
-              type: 'string',
-              maxLength: 200,
-              description: 'Part of a chat name or number.',
-            },
-            limit,
-            page,
+  const tools: Array<{ spec: ToolSpec; run: ToolHandler['execute'] }> = [
+    {
+      spec: {
+        name: 'list_chats',
+        description: 'Chats, newest first. Filter by name; paged.',
+        props: {
+          query: {
+            type: 'string',
+            maxLength: 200,
+            description: 'Part of a chat name or number.',
           },
-        },
-        async run(a) {
-          const { chats } = access('list_chats', 'read')
-          const body = (await ask('list_chats', '/chats', { ...a, chats }, 15_000)) as {
-            chats?: ChatRow[]
-          }
-          return json({
-            chats: (body.chats ?? []).map((row) => ({
-              id: row.jid,
-              name: row.name,
-              group: row.group,
-              lastMessage: when(row.lastTime),
-              ...(row.lastText ? { lastText: row.lastText, lastFromMe: row.lastFromMe } : {}),
-            })),
-          })
+          limit,
+          page,
         },
       },
-      {
-        spec: {
-          name: 'read_messages',
-          description: 'Messages of one chat, newest first. Before/after a date; paged.',
-          props: {
-            chat,
-            before: {
-              type: 'string',
-              maxLength: 40,
-              description: 'Only messages before this date (ISO 8601).',
-            },
-            after: {
-              type: 'string',
-              maxLength: 40,
-              description: 'Only messages after this date (ISO 8601).',
-            },
-            limit,
-            page,
+      async run(a, signal) {
+        const { chats } = access('read')
+        const body = (await ask('/chats', { ...a, chats }, { signal })) as {
+          chats?: ChatRow[]
+        }
+        return json({
+          chats: (body.chats ?? []).map((row) => ({
+            id: row.jid,
+            name: row.name,
+            group: row.group,
+            lastMessage: when(row.lastTime),
+            ...(row.lastText ? { lastText: row.lastText, lastFromMe: row.lastFromMe } : {}),
+          })),
+        })
+      },
+    },
+    {
+      spec: {
+        name: 'read_messages',
+        description: 'Messages of one chat, newest first. Before/after a date; paged.',
+        props: {
+          chat,
+          before: {
+            type: 'string',
+            maxLength: 40,
+            description: 'Only messages before this date (ISO 8601).',
           },
-          required: ['chat'],
+          after: {
+            type: 'string',
+            maxLength: 40,
+            description: 'Only messages after this date (ISO 8601).',
+          },
+          limit,
+          page,
         },
-        async run(a) {
-          access('read_messages', 'read', a.chat as string)
-          const body = (await ask(
-            'read_messages',
-            '/messages',
+        required: ['chat'],
+      },
+      async run(a, signal) {
+        access('read', a.chat as string)
+        const body = (await ask(
+          '/messages',
+          {
+            chat: a.chat,
+            before: seconds(a.before, 'before'),
+            after: seconds(a.after, 'after'),
+            ...(a.limit === undefined ? {} : { limit: a.limit }),
+            ...(a.page === undefined ? {} : { page: a.page }),
+          },
+          { signal },
+        )) as { messages?: MessageRow[] }
+        return json({ messages: (body.messages ?? []).map(shownMessage) })
+      },
+    },
+    {
+      spec: {
+        name: 'search_messages',
+        description: 'Words in all chats or one chat.',
+        props: {
+          query: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: 'The words to find.',
+          },
+          chat: { ...chat, description: 'Only this chat, by its id from list_chats.' },
+          limit,
+          page,
+        },
+        required: ['query'],
+      },
+      async run(a, signal) {
+        const { chats } = access('read', a.chat as string | undefined)
+        const body = (await ask('/messages', { ...a, chats }, { signal })) as {
+          messages?: MessageRow[]
+        }
+        return json({ messages: (body.messages ?? []).map(shownMessage) })
+      },
+    },
+    {
+      spec: {
+        name: 'search_contacts',
+        description: 'Contacts by name or number.',
+        props: {
+          query: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: 'Part of a name or number.',
+          },
+        },
+        required: ['query'],
+      },
+      async run(a, signal) {
+        access('contacts')
+        const body = (await ask('/contacts', { query: a.query }, { signal })) as {
+          contacts?: Array<{ jid: string; name: string }>
+        }
+        return json({
+          contacts: (body.contacts ?? []).map((row) => ({ id: row.jid, name: row.name })),
+        })
+      },
+    },
+    {
+      spec: {
+        name: 'get_media',
+        description: "Get a message's media. Saves it to downloads.",
+        props: {
+          chat,
+          message: {
+            type: 'string',
+            maxLength: 64,
+            pattern: MESSAGE,
+            description: 'The message id, from read_messages or search_messages.',
+          },
+        },
+        required: ['chat', 'message'],
+      },
+      async run(a) {
+        access('read', a.chat as string)
+        const out = path.join(
+          config.downloads,
+          `${randomBytes(8).toString('hex')}_${a.message as string}.jpg`,
+        )
+        const body = (await ask(
+          '/media',
+          { id: a.message, chat: a.chat, out },
+          { signal: currentRequestSignal(), timeoutMs: 70_000 },
+          MEDIA_REFUSALS,
+        )) as { kind?: string; mime?: string; size?: number; path?: string; preview?: string }
+        if (typeof body.path !== 'string' || path.dirname(body.path) !== config.downloads)
+          throw new Error('unavailable')
+        return {
+          content: [
+            ...(body.kind === 'image' && body.preview
+              ? [{ type: 'image' as const, data: body.preview, mimeType: 'image/jpeg' }]
+              : []),
             {
-              chat: a.chat,
-              before: seconds(a.before, 'before'),
-              after: seconds(a.after, 'after'),
-              ...(a.limit === undefined ? {} : { limit: a.limit }),
-              ...(a.page === undefined ? {} : { page: a.page }),
+              type: 'text',
+              text: JSON.stringify({
+                saved: body.path,
+                kind: body.kind,
+                type: body.mime,
+                bytes: body.size,
+              }),
             },
-            15_000,
-          )) as { messages?: MessageRow[] }
-          return json({ messages: (body.messages ?? []).map(shownMessage) })
-        },
+          ],
+        }
       },
-      {
-        spec: {
-          name: 'search_messages',
-          description: 'Words in all chats or one chat.',
-          props: {
-            query: {
-              type: 'string',
-              minLength: 1,
-              maxLength: 200,
-              description: 'The words to find.',
-            },
-            chat: { ...chat, description: 'Only this chat, by its id from list_chats.' },
-            limit,
-            page,
+    },
+    {
+      spec: {
+        name: 'list_groups',
+        description:
+          'The groups whose "Can write" is on: their names and ids. Works even when reading is off.',
+        props: {},
+      },
+      async run() {
+        const { groups } = access('write')
+        return json({ groups: groups.map((group) => ({ id: group.jid, name: group.name })) })
+      },
+    },
+    {
+      spec: {
+        name: 'send_to_group',
+        description: `Text, and optionally one file, to a group whose "Can write" is on. The file must be in ${config.files}, up to 100 MB.`,
+        props: {
+          group: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: 'The group, by its name or id from list_groups.',
           },
-          required: ['query'],
-        },
-        async run(a) {
-          const { chats } = access('search_messages', 'read', a.chat as string | undefined)
-          const body = (await ask('search_messages', '/messages', { ...a, chats }, 15_000)) as {
-            messages?: MessageRow[]
-          }
-          return json({ messages: (body.messages ?? []).map(shownMessage) })
-        },
-      },
-      {
-        spec: {
-          name: 'search_contacts',
-          description: 'Contacts by name or number.',
-          props: {
-            query: {
-              type: 'string',
-              minLength: 1,
-              maxLength: 200,
-              description: 'Part of a name or number.',
-            },
+          text: {
+            type: 'string',
+            maxLength: 20_000,
+            description: 'The message, or the caption of the file.',
           },
-          required: ['query'],
-        },
-        async run(a) {
-          access('search_contacts', 'contacts')
-          const body = (await ask('search_contacts', '/contacts', { query: a.query }, 15_000)) as {
-            contacts?: Array<{ jid: string; name: string }>
-          }
-          return json({
-            contacts: (body.contacts ?? []).map((row) => ({ id: row.jid, name: row.name })),
-          })
-        },
-      },
-      {
-        spec: {
-          name: 'get_media',
-          description:
-            "The image or PDF of one message. The image comes back inline; the file is saved in the plugin's downloads folder.",
-          props: {
-            chat,
-            message: {
-              type: 'string',
-              maxLength: 64,
-              pattern: MESSAGE,
-              description: 'The message id, from read_messages or search_messages.',
-            },
+          file: {
+            type: 'string',
+            maxLength: 1000,
+            description: `Absolute path of one file in ${config.files}.`,
           },
-          required: ['chat', 'message'],
         },
-        async run(a) {
-          access('get_media', 'read', a.chat as string)
-          const out = path.join(
-            config.downloads,
-            `${randomBytes(8).toString('hex')}_${a.message as string}.jpg`,
-          )
-          const body = (await ask(
-            'get_media',
-            '/media',
-            { id: a.message, chat: a.chat, out },
-            70_000,
-            MEDIA_REFUSALS,
-          )) as { kind?: string; mime?: string; size?: number; path?: string; preview?: string }
-          if (
-            typeof body.path !== 'string' ||
-            path.dirname(body.path) !== config.downloads ||
-            (body.kind !== 'image' && body.kind !== 'pdf')
-          )
-            throw new Error('unavailable')
-          return {
-            content: [
-              ...(body.kind === 'image' && body.preview
-                ? [{ type: 'image' as const, data: body.preview, mimeType: 'image/jpeg' }]
-                : []),
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  saved: body.path,
-                  kind: body.kind,
-                  type: body.mime,
-                  bytes: body.size,
-                }),
-              },
-            ],
-          }
-        },
+        required: ['group'],
       },
-      {
-        spec: {
-          name: 'list_groups',
-          description:
-            'The groups whose "Can write" is on: their names and ids. Works even when reading is off.',
-          props: {},
-        },
-        async run() {
-          const { groups } = access('list_groups', 'write')
-          return json({ groups: groups.map((group) => ({ id: group.jid, name: group.name })) })
-        },
-      },
-      {
-        spec: {
-          name: 'send_to_group',
-          description: `Text, and optionally one file, to a group whose "Can write" is on. The file must be in ${config.files}, up to 100 MB.`,
-          props: {
-            group: {
-              type: 'string',
-              minLength: 1,
-              maxLength: 200,
-              description: 'The group, by its name or id from list_groups.',
-            },
-            text: {
-              type: 'string',
-              maxLength: 20_000,
-              description:
-                'The message, or the caption of the file. At most 4,000 characters; 1,000 with a file.',
-            },
-            file: {
-              type: 'string',
-              maxLength: 1000,
-              description: `Absolute path of one file in ${config.files}.`,
-            },
-          },
-          required: ['group'],
-        },
-        async run(a) {
-          const tool = 'send_to_group'
-          const text = (a.text as string | undefined) ?? ''
-          const file = a.file as string | undefined
-          if (file === undefined && text.trim() === '')
-            throw new PublicToolError('invalid arguments: "text" is required')
-          const group = groupNamed(tool, a.group as string)
-          if (
-            characters(text) >
-            (file === undefined ? SEND_LIMITS.textCharacters : SEND_LIMITS.captionCharacters)
-          )
-            throw refusals.refuse(tool, file === undefined ? 'too-long' : 'caption-too-long')
-          const attached = file === undefined ? undefined : await attachment(tool, file)
-          // File preparation can outlast a change to the selected group's permission.
-          groupNamed(tool, group.jid)
-          const reservation = deps.policy.reserve(group.jid, text, attached?.sha256)
-          if (!reservation.ok) throw refusals.refuse(tool, reservation.why)
-          const sent = settings.get().prefix
-            ? text.trim() === ''
-              ? MARK
-              : `${MARK} ${text}`
-            : text
-          const reply = await bridge.call(
+      async run(a) {
+        const text = (a.text as string | undefined) ?? ''
+        const file = a.file as string | undefined
+        if (file === undefined && text.trim() === '')
+          throw new PublicToolError('invalid arguments: "text" is required')
+        const group = groupNamed(a.group as string)
+        const attached = file === undefined ? undefined : await attachment(file)
+        // File preparation can outlast a change to the selected group's permission.
+        groupNamed(group.jid)
+        const reservation = deps.policy.reserve(group.jid, text, attached?.sha256)
+        if (!reservation.ok) throw refuse(reservation.why)
+        const sent = settings.get().prefix ? (text.trim() === '' ? MARK : `${MARK} ${text}`) : text
+        const reply = await bridge
+          .call(
             '/send',
             {
               group: group.jid,
@@ -439,36 +426,44 @@ export function createWhatsAppTools(deps: ToolDeps): ToolHandler[] {
             },
             { signal: currentRequestSignal(), timeoutMs: attached ? 115_000 : 30_000 },
           )
-          if (reply.status === 200)
-            return json({
-              sent: true,
+          .catch((error: unknown) => {
+            // Only a send no bridge program was running to take certainly didn't go out; one that
+            // failed on its way may have, so it keeps counting.
+            if (!(error instanceof BridgeNotRunning)) throw error
+            reservation.release()
+            throw refuse(unlinked() ? 'not-linked' : 'busy')
+          })
+        if (reply.status === 200)
+          return json({
+            sent: true,
+            group: group.name,
+            ...(attached ? { file: attached.name } : {}),
+          })
+        const { code, refusal: said } = refusalIn(SEND_REFUSALS, reply.body)
+        const refusal = truly(said)
+        if (code === 'caption_failed') {
+          const partial = reply.body as { cause: string }
+          return {
+            isError: true,
+            ...json({
+              audioSent: true,
+              captionSent: false,
+              error: partial.cause,
               group: group.name,
               ...(attached ? { file: attached.name } : {}),
-            })
-          const { code, refusal } = refusalIn(SEND_REFUSALS, reply.body)
-          if (code === 'caption_failed') {
-            const partial = reply.body as { cause: string }
-            return {
-              isError: true,
-              ...json({
-                audioSent: true,
-                captionSent: false,
-                error: partial.cause,
-                group: group.name,
-                ...(attached ? { file: attached.name } : {}),
-              }),
-            }
+            }),
           }
-          // A send that failed on the way may still have gone out, so it keeps counting.
-          if (code !== 'send_failed') reservation.release()
-          if (refusal) throw refusals.refuse(tool, refusal)
-          throw new Error(JSON.stringify(reply))
-        },
+        }
+        // A send that failed on the way may still have gone out, so it keeps counting.
+        if (code !== 'send_failed') reservation.release()
+        if (refusal) throw refuse(refusal)
+        throw new Error(JSON.stringify(reply))
       },
-    ]
+    },
+  ]
 
   return tools.map(({ spec, run }) => ({
     definition: { name: spec.name, description: spec.description, inputSchema: jsonSchemaOf(spec) },
-    execute: (raw) => run(parseArgs(spec, raw)),
+    execute: (raw, signal) => run(parseArgs(spec, raw), signal),
   }))
 }

@@ -2,8 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { startBridge, type Bridge } from '../src/bridge.js'
+import { BridgeNotRunning, BridgeUnavailable, startBridge, type Bridge } from '../src/bridge.js'
 import { loadConfig } from '../src/config.js'
 import { silentLogger } from '../src/logger.js'
 import { createSettingsStore } from '../src/settings.js'
@@ -25,9 +26,11 @@ process.stdin.on('data', (chunk) => {
   started = true
   const cfg = JSON.parse(line.slice(0, line.indexOf('\\n')))
   dataDir = cfg.dataDir
-  fs.writeFileSync(path.join(cfg.dataDir, 'fake-run.json'), JSON.stringify({
+  const runFile = path.join(cfg.dataDir, 'fake-run.json')
+  fs.writeFileSync(runFile + '.tmp', JSON.stringify({
     pid: process.pid, cwd: process.cwd(), env: Object.keys(process.env).sort(), config: cfg,
   }))
+  fs.renameSync(runFile + '.tmp', runFile)
   fs.writeFileSync(path.join(cfg.dataDir, 'session.db'), 'fictional session')
   const server = http.createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer ' + cfg.token) { res.writeHead(401); res.end('{}'); return }
@@ -57,6 +60,11 @@ process.stdin.on('data', (chunk) => {
       })
       return
     }
+    if (req.url === '/send') {
+      // A send the phone never confirms: recorded as it arrives, and never answered.
+      fs.appendFileSync(path.join(cfg.dataDir, 'fake-sends'), process.pid + '\\n')
+      return
+    }
     const linked = fs.existsSync(path.join(cfg.dataDir, 'fake-linked'))
     res.end(JSON.stringify({ state: linked ? 'linked' : 'unlinked', expired: false, account: '' }))
   })
@@ -65,11 +73,20 @@ process.stdin.on('data', (chunk) => {
 process.stdin.on('end', () => process.exit(dataDir && fs.existsSync(path.join(dataDir, 'fake-phone-logout-on-close')) ? 3 : 0))
 `
 
+const HELD_ANNOUNCEMENT = FAKE.replace(
+  "  server.listen(0, '127.0.0.1', () => process.stdout.write(JSON.stringify({ listening: server.address().port }) + '\\n'))",
+  `  const waiting = setInterval(() => {
+    if (!fs.existsSync(path.join(cfg.dataDir, 'fake-announce'))) return
+    clearInterval(waiting)
+    server.listen(0, '127.0.0.1', () => process.stdout.write(JSON.stringify({ listening: server.address().port }) + '\\n'))
+  }, 20)`,
+)
+
 async function until(check: () => boolean, ms = 10_000): Promise<void> {
   const end = Date.now() + ms
   while (!check()) {
     if (Date.now() > end) throw new Error('timed out')
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await delay(20)
   }
 }
 
@@ -121,6 +138,55 @@ function setup(program = FAKE, built = program) {
 }
 
 describe('the bridge program', () => {
+  it('accepts a late port announcement from the original bridge', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const { bridge, config, run } = setup(HELD_ANNOUNCEMENT)
+      await until(() => run() !== null)
+      const firstPid = run()!.pid
+      expect(bridge.status().state).toBe('starting')
+      await vi.advanceTimersByTimeAsync(30_001)
+      fs.writeFileSync(path.join(config.bridgeData, 'fake-announce'), '')
+      await until(() => bridge.status().state !== 'starting')
+      expect(bridge.status().state).toBe('unlinked')
+      expect(run()!.pid).toBe(firstPid)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('finishes an explicit logout when the original bridge never announces a port', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      const { bridge, config, run, unlinked } = setup(HELD_ANNOUNCEMENT)
+      await until(() => run() !== null)
+      const pid = run()!.pid
+      const marker = path.join(config.home, 'log-out.pending')
+      const messages = path.join(config.bridgeData, 'messages.db')
+      fs.writeFileSync(messages, 'older fictional messages')
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      const done = bridge.unlink()
+      expect(bridge.status().state).toBe('unlinked')
+      expect(fs.existsSync(marker)).toBe(true)
+      await vi.advanceTimersByTimeAsync(19_999)
+      expect(fs.existsSync(messages)).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(1)
+      // Poll the actual child exit without advancing the process's startup clock.
+      const deadline = performance.now() + 1000
+      while (unlinked() === 0 && performance.now() < deadline) await delay(20)
+      expect(unlinked()).toBe(1)
+      await done
+      expect(() => process.kill(pid, 0)).toThrow()
+      expect(fs.existsSync(marker)).toBe(false)
+      expect(fs.existsSync(messages)).toBe(false)
+      expect(bridge.status().removeOnPhone).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('runs the local program even when its bytes differ from the build digest', async () => {
     const { bridge, config, run } = setup(FAKE, FAKE + '// another build\n')
     await until(() => bridge.status().state !== 'starting')
@@ -270,6 +336,36 @@ describe('the bridge program', () => {
     const second = run()!.pid
     await bridge.close()
     expect(() => process.kill(second, 0)).toThrow()
+  })
+
+  it('says a call never reached the bridge only when no bridge program was running to take it', async () => {
+    const { bridge, config, run } = setup()
+    fs.writeFileSync(path.join(config.bridgeData, 'fake-linked'), '')
+    await until(() => bridge.groupsRead())
+    const arrived = path.join(config.bridgeData, 'fake-sends')
+    const reached = () =>
+      fs.existsSync(arrived) ? fs.readFileSync(arrived, 'utf8').trim().split('\n').length : 0
+    const send = (timeoutMs: number) =>
+      bridge
+        .call('/send', { group: '120363000000000001@g.us', text: 'Fictional note' }, { timeoutMs })
+        .then(
+          () => null,
+          (error: unknown) => error,
+        )
+    const timedOut = await send(500)
+    const cutOff = send(10_000)
+    await until(() => reached() === 2)
+    process.kill(run()!.pid, 'SIGKILL')
+    // Both reached the bridge, so neither is said to have found none.
+    for (const failed of [timedOut, await cutOff]) {
+      expect(failed).toBeInstanceOf(BridgeUnavailable)
+      expect(failed).not.toBeInstanceOf(BridgeNotRunning)
+    }
+    await until(() => bridge.status().state === 'unavailable')
+    // The groups stay as last read until the restart, so a send gets as far as the call.
+    expect(bridge.groupsRead()).toBe(true)
+    expect(await send(10_000)).toBeInstanceOf(BridgeNotRunning)
+    expect(reached()).toBe(2)
   })
 
   it('records and wipes a phone-side logout received while closing', async () => {
