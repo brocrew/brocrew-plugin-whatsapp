@@ -39,7 +39,8 @@ export async function assemblePluginRelease({ id, out, sourceCommit, targets, bu
         : 'Lets agents read your WhatsApp chats when you allow it, and send to the groups you choose.',
     version,
     authors,
-    minAppVersion: '0.2.20',
+    // WhatsApp 0.1.13 requires conversation-messages-v1, which BroCrew advertises from 0.2.71.
+    minAppVersion: id === 'whatsapp' ? '0.2.71' : '0.2.20',
     sourceCommit,
     targets: downloads,
   }
