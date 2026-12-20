@@ -7,6 +7,7 @@ import type { Bridge } from './bridge.js'
 import { ConfigError, loadConfig } from './config.js'
 import { createLogger } from './logger.js'
 import { createSettingsStore } from './settings.js'
+import { announceListening } from '../../shared/announce-listening.js'
 
 /** The bridge program's SHA-256, written in when the package is built. */
 declare const BROCREW_BRIDGE_SHA256: string
@@ -36,13 +37,7 @@ async function main(): Promise<void> {
     )
     process.exit(1)
   }
-  if (process.connected)
-    process.send?.({
-      channel: 'brocrew-plugin-node:v1',
-      runId: process.env.BROCREW_PLUGIN_RUN_ID,
-      type: 'listening',
-      port: (running.httpServer.address() as { port: number }).port,
-    })
+  announceListening(running.httpServer)
   let stopping = false
   const stop = () => {
     if (stopping) return
@@ -56,6 +51,3 @@ async function main(): Promise<void> {
   )
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) void main()
-
-export { startWhatsApp } from './app.js'
-export { loadConfig } from './config.js'

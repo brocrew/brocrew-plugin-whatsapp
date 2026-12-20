@@ -4,14 +4,14 @@ import { BridgeNotRunning, BridgeUnavailable, type Bridge, type BridgeGroup } fr
 import type { WhatsAppConfig } from '../config.js'
 import { LocalFileGuardError, openGuardedFile } from '../localFileGuard.js'
 import { createRefusal, type RefusalCode } from '../refusals.js'
-import type { SettingsStore } from '../settings.js'
+import { canReadChat, GROUP_ID, type SettingsStore } from '../settings.js'
 import { currentRequestSignal } from '../shared/requestSignal.js'
 import { PublicToolError, type ToolHandler, type ToolResult } from '../shared/toolServer.js'
 import { fileFieldsMeta } from '../../../shared/tool-dispatch.js'
 import { jsonSchemaOf, parseArgs, type PropSpec, type ToolSpec } from './schema.js'
 
 /** What begins every message an agent sends while the 🤖 option is on. */
-export const MARK = '🤖'
+const MARK = '🤖'
 const CHAT = /^[0-9A-Za-z._:-]{1,64}@(?:s\.whatsapp\.net|g\.us|lid)$/
 const MESSAGE = /^[0-9A-Za-z_-]{5,64}$/
 
@@ -150,7 +150,7 @@ export function createWhatsAppTools(deps: ToolDeps): ToolHandler[] {
       mode !== 'write' &&
       !read &&
       (mode === 'contacts' ||
-        (chat === undefined ? writable.length === 0 : !writable.includes(chat)))
+        (chat === undefined ? writable.length === 0 : !canReadChat(settings.get(), chat)))
     )
       throw refuse('read-off')
     if (unlinked()) throw refuse('not-linked')
@@ -196,6 +196,63 @@ export function createWhatsAppTools(deps: ToolDeps): ToolHandler[] {
   }
 
   const tools: Array<{ spec: ToolSpec; run: ToolHandler['execute'] }> = [
+    {
+      spec: {
+        name: 'subscribe_group',
+        description:
+          'Watch a group this plugin lets you read. New messages send a note to this conversation, including messages received while the app was closed.',
+        props: {
+          group: { type: 'string', maxLength: 80, pattern: GROUP_ID, description: 'The group id.' },
+        },
+        required: ['group'],
+      },
+      async run(a, signal, caller) {
+        if (!caller) throw new PublicToolError('Subscribe from an app conversation.')
+        const group = a.group as string
+        access('read', group)
+        let cancelled = false
+        const stop = settings.onChange((cancellation) => {
+          if (cancellation === undefined) return
+          if (cancellation === 'all') cancelled = true
+          else if (cancellation === 'unreadable') {
+            if (!canReadChat(settings.get(), group)) cancelled = true
+          } else if (
+            cancellation.group === group &&
+            (!cancellation.caller ||
+              (cancellation.caller.workspace === caller.workspace &&
+                cancellation.caller.conversation === caller.conversation))
+          )
+            cancelled = true
+        })
+        try {
+          const head = (await ask('/message-events', { chat: group, head: true }, { signal })) as {
+            cursor: number
+          }
+          if (cancelled) return json({ subscribed: false, group })
+          access('read', group)
+          settings.subscribeGroup(group, caller, head.cursor)
+          return json({ subscribed: true, group })
+        } finally {
+          stop()
+        }
+      },
+    },
+    {
+      spec: {
+        name: 'unsubscribe_group',
+        description: 'Stop new-message notes for this group in this conversation.',
+        props: {
+          group: { type: 'string', maxLength: 80, pattern: GROUP_ID, description: 'The group id.' },
+        },
+        required: ['group'],
+      },
+      run(a, _signal, caller) {
+        if (!caller) throw new PublicToolError('Unsubscribe from an app conversation.')
+        const group = a.group as string
+        settings.unsubscribeGroup(group, caller)
+        return json({ subscribed: false, group })
+      },
+    },
     {
       spec: {
         name: 'list_chats',
@@ -456,6 +513,6 @@ export function createWhatsAppTools(deps: ToolDeps): ToolHandler[] {
       inputSchema: jsonSchemaOf(spec),
       ...fileFieldsMeta(spec.files),
     },
-    execute: (raw, signal) => run(parseArgs(spec, raw), signal),
+    execute: (raw, signal, caller) => run(parseArgs(spec, raw), signal, caller),
   }))
 }

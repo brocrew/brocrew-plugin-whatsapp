@@ -10,9 +10,9 @@ import {
 export const ROWING = { jid: '120363000000000001@g.us', name: 'Harbour Rowing Club' }
 export const ALLOTMENT = { jid: '120363000000000002@g.us', name: 'Allotment Society' }
 export const ALTOS = { jid: '120363000000000003@g.us', name: 'Choir Altos' }
-export const ALTOS_TWO = { jid: '120363000000000004@g.us', name: 'choir altos' }
+const ALTOS_TWO = { jid: '120363000000000004@g.us', name: 'choir altos' }
 export const INES = '15550000001@s.whatsapp.net'
-export const TOMAS = '15550000002@s.whatsapp.net'
+const TOMAS = '15550000002@s.whatsapp.net'
 
 interface FakeMessage {
   id: string
@@ -78,6 +78,21 @@ export class FakeBridge implements Bridge {
   running = true
   unlinked = 0
 
+  private listeners = new Set<() => void>()
+  onMessages(listener: () => void) {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+  receive(message: FakeMessage) {
+    const index = this.messages.findIndex(
+      (one) => one.id === message.id && one.chat === message.chat,
+    )
+    if (index < 0) this.messages.push(message)
+    else this.messages[index] = message
+    for (const listener of this.listeners) listener()
+  }
   status(): BridgeStatus {
     return {
       state: this.state,
@@ -110,6 +125,22 @@ export class FakeBridge implements Bridge {
     const ok = (value: unknown): BridgeReply => ({ status: 200, body: value })
     const refused = (error: string): BridgeReply => ({ status: 400, body: { error } })
     switch (route) {
+      case '/message-events': {
+        const events = this.messages
+          .map((one, index) => ({
+            cursor: index + 1,
+            id: one.id,
+            chat: one.chat,
+            name: one.chatName,
+          }))
+          .filter((one) => one.chat === asked.chat)
+        return ok({
+          cursor: events.at(-1)?.cursor ?? 0,
+          messages: asked.head
+            ? []
+            : events.filter((one) => one.cursor > Number(asked.after ?? 0)).slice(0, 100),
+        })
+      }
       case '/groups':
         return ok({ groups: this.groups() })
       case '/chats':

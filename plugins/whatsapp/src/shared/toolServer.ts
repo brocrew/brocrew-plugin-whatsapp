@@ -1,3 +1,7 @@
+import {
+  conversationContext,
+  type ConversationContext,
+} from '../../../shared/conversation-messages.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { dispatchTool, type ToolDefinition } from '../../../shared/tool-dispatch.js'
@@ -8,14 +12,17 @@ import {
   type CallReceipts,
 } from '../../../shared/call-receipts.js'
 export { PublicToolError } from '../../../shared/tool-dispatch.js'
-export type { ToolDefinition } from '../../../shared/tool-dispatch.js'
 export type ToolResult = {
   isError?: boolean
   content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>
 }
 export interface ToolHandler {
   definition: ToolDefinition
-  execute(args: Record<string, unknown>, signal: AbortSignal): ToolResult | Promise<ToolResult>
+  execute(
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    caller?: ConversationContext,
+  ): ToolResult | Promise<ToolResult>
 }
 export interface ToolServerOptions {
   name: string
@@ -43,7 +50,7 @@ export function createToolServer(options: ToolServerOptions): Server {
     const signal = disconnected ? AbortSignal.any([extra.signal, disconnected]) : extra.signal
     return withCallReceipt(options.receipts, request.params, signal, async (signal) => {
       return await dispatchTool(tools, toolName, args, (tool, parsed) =>
-        tool.execute(parsed, signal),
+        tool.execute(parsed, signal, conversationContext(request.params._meta)),
       )
     })
   })
