@@ -1,6 +1,6 @@
 {
   "name": "brocrew-plugin-whatsapp",
-  "version": "0.1.16",
+  "version": "0.1.19",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
