@@ -1,6 +1,6 @@
 {
   "name": "@brocrew/whatsapp-plugin",
-  "version": "0.1.16",
+  "version": "0.1.18",
   "private": true,
   "type": "module",
   "description": "WhatsApp chats and group messages for BroCrew",
