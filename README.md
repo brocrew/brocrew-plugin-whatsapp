@@ -1,5 +1,7 @@
 # WhatsApp plugin for BroCrew
 
-This repository is a clean source export of the WhatsApp plugin maintained and integration-tested with BroCrew. It contains no app history, no WhatsApp session and no messages. Its release workflow builds reproducible archives for macOS arm64 and Windows x64 with Go 1.27.2 and no cgo, runs the tests with a fake bridge and made-up chats, and emits the entry for BroCrew’s plugin list. Users install from Settings → Plugins and link a phone by scanning a QR code; they run no commands and supply no key or token.
+Lets BroCrew’s agents read your WhatsApp chats when you allow it, and send to the groups you choose, on macOS (Apple silicon) and Windows (x64). Install it in BroCrew from Settings → Plugins and link your phone by scanning a QR code.
 
-BroCrew installs the archive for its own system; on Windows that needs an app whose plugin host runs plugins there. The plugin’s own notes are in `plugins/whatsapp/README.md`; the copied code’s MIT notice is in `plugins/whatsapp/bridge/UPSTREAM-LICENSE`.
+This repository holds the plugin’s source, its tests, which use a fake bridge and made-up chats, and its releases. The source is developed in [brocrew/brocrew](https://github.com/brocrew/brocrew), so please open issues and pull requests there.
+
+The plugin’s own notes are in `plugins/whatsapp/README.md`; the copied code’s MIT notice is in `plugins/whatsapp/bridge/UPSTREAM-LICENSE`.
