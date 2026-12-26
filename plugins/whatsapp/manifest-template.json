@@ -1,7 +1,7 @@
 {
   "format": 2,
   "id": "whatsapp",
-  "version": "0.1.26",
+  "version": "0.1.28",
   "sourceCommit": "0000000000000000000000000000000000000000",
   "platforms": [
     {
@@ -215,6 +215,10 @@
       {
         "id": "no-groups",
         "text": "No groups yet."
+      },
+      {
+        "id": "groups-unknown",
+        "text": "WhatsApp isn't giving the groups right now. Reading still works."
       },
       {
         "id": "prefix",
